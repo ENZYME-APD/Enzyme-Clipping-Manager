@@ -1,0 +1,19 @@
+---
+name: EnzymeClippingManager
+version: 0.1.0-beta.1
+authors:
+- Enzyme Digital Solutions
+description: >
+  A panel listing every clipping plane with tick boxes. Turn planes on and off in bulk, solo
+  them, flip them, and set which viewports and layout details each one cuts. Save combinations
+  as Clipping States (optionally linked to a named view) and recall them with one click.
+  Rhino 8 and 9, Windows and Mac.
+url: https://github.com/ENZYME-APD/Enzyme-Clipping-Manager
+icon: icon.png
+keywords:
+- clipping-plane
+- section
+- viewport
+- views
+- layout
+- enzyme

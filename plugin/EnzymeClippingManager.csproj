@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- Rhino 8 Windows: net48 / net7.0  ·  Rhino 8 Mac: net7.0
+         Rhino 9 Windows: net48 / net8.0  ·  Rhino 9 Mac: net8.0 (loads net7.0 builds) -->
+    <TargetFrameworks>net7.0;net48</TargetFrameworks>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <TargetExt>.rhp</TargetExt>
+    <NoWarn>NU1701;CA1416;NETSDK1138</NoWarn>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>EnzymeClippingManager</RootNamespace>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <Version>0.1.0-beta.1</Version>
+    <Title>Enzyme Clipping Manager</Title>
+    <Company>Enzyme Digital Solutions</Company>
+    <Description>Panel listing every clipping plane with tick boxes, bulk on/off/solo, per-viewport assignment and saved Clipping States.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="RhinoCommon" Version="8.0.23304.9001" ExcludeAssets="runtime" />
+    <PackageReference Include="System.Drawing.Common" Version="7.0.0" ExcludeAssets="runtime" Condition="'$(TargetFramework)' == 'net7.0'" />
+    <EmbeddedResource Include="EmbeddedResources\**\*" />
+  </ItemGroup>
+
+</Project>
