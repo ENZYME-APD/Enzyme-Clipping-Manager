@@ -35,8 +35,9 @@ namespace EnzymeClippingManager.Core
 
   /// <summary>
   /// Turns clipping planes into 2D section drawings (Make2D with the plane as the cut), one file per
-  /// plane named after it. Rhino hides the side the plane's arrow points to (Make2D does the same), so
-  /// the camera stands on that side and looks back against the arrow, at the cut face, as in the viewport.
+  /// plane named after it. Rhino hides the side the plane's arrow points to, so the camera stands on that
+  /// side and looks back against the arrow, at the cut face, as in the viewport. Which side Make2D keeps
+  /// is tested once at runtime (see MakeTwoDKeepsNormalSide).
   /// Results are mapped back to world space and laid out in our own drawing frame (right = view
   /// direction × up), so the output never depends on Make2D's internal coordinate convention.
   /// Drawings use a frame tied to the world origin, so parallel sections line up when overlaid.
@@ -148,6 +149,48 @@ namespace EnzymeClippingManager.Core
       return vi;
     }
 
+    // ------------------------------------------------------------------ Make2D clipping convention
+    static bool? _keepsNormalSide;
+
+    /// <summary>
+    /// Tests once which side Make2D's AddClippingPlane keeps: a box sits on the normal side of a
+    /// plane; if Make2D still draws it, it keeps the normal side.
+    /// </summary>
+    static bool MakeTwoDKeepsNormalSide()
+    {
+      if (_keepsNormalSide.HasValue) return _keepsNormalSide.Value;
+      bool keeps = false;
+      try
+      {
+        var box = new Box(Plane.WorldXY, new Interval(0, 1), new Interval(0, 1), new Interval(1, 2)).ToBrep();
+        var vi = new ViewportInfo();
+        vi.ChangeToParallelProjection(true);
+        vi.SetCameraLocation(new Point3d(0.5, 0.5, 10));
+        vi.SetCameraDirection(-Vector3d.ZAxis);
+        vi.SetCameraUp(Vector3d.YAxis);
+        vi.SetFrustum(-2, 2, -2, 2, 0.1, 20);
+        var p = new HiddenLineDrawingParameters { AbsoluteTolerance = 0.001, Flatten = true };
+        p.SetViewport(vi);
+        p.AddGeometry(box, null);
+        p.AddClippingPlane(Plane.WorldXY);        // normal +Z, the box is above it
+        using (var hld = HiddenLineDrawing.Compute(p, false))
+          keeps = hld != null && hld.Segments.Any(sg => sg != null && sg.SegmentVisibility == HiddenLineDrawingSegment.Visibility.Visible);
+      }
+      catch { keeps = false; }
+      _keepsNormalSide = keeps;
+      RhinoApp.WriteLine("Clipping Manager: Make2D keeps the " + (keeps ? "normal" : "opposite") + " side of clipping planes.");
+      return keeps;
+    }
+
+    /// <summary>A plane that makes Make2D keep the side opposite <paramref name="arrow"/>.</summary>
+    static Plane KeepOppositeOf(Point3d origin, Plane basis, Vector3d arrow, bool keepsNormal)
+    {
+      // basis normal = basis.ZAxis; flip it when it points the wrong way for this Make2D convention
+      bool normalIsArrow = basis.ZAxis * arrow > 0;
+      bool flip = keepsNormal ? normalIsArrow : !normalIsArrow;
+      return flip ? new Plane(origin, -basis.XAxis, basis.YAxis) : new Plane(origin, basis.XAxis, basis.YAxis);
+    }
+
     // ------------------------------------------------------------------ one drawing
     sealed class DrawingCurve { public Curve Curve; public Tag Tag; public string Kind; }
 
@@ -163,11 +206,14 @@ namespace EnzymeClippingManager.Core
       };
       p.SetViewport(Camera(cut, bb, out var frame));
       foreach (var s in sources) p.AddGeometry(s.Geometry, s.Xform, s.Tag);
-      p.AddClippingPlane(cut);
+      // Rhino's viewport hides the arrow side: make Make2D keep the opposite side, whatever its convention
+      bool keepsNormal = MakeTwoDKeepsNormalSide();
+      var n = cut.ZAxis;
+      p.AddClippingPlane(KeepOppositeOf(cut.Origin, cut, n, keepsNormal));
       if (opt.Depth > 0)
       {
-        // a second plane, facing away from the cut, hides everything further than Depth behind it
-        p.AddClippingPlane(new Plane(cut.Origin - cut.ZAxis * opt.Depth, -cut.XAxis, cut.YAxis));
+        // a second plane Depth behind the cut that keeps the side towards the cut
+        p.AddClippingPlane(KeepOppositeOf(cut.Origin - n * opt.Depth, cut, -n, keepsNormal));
       }
 
       var result = new List<DrawingCurve>();
