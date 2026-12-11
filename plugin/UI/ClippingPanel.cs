@@ -81,7 +81,8 @@ namespace EnzymeClippingManager.UI
           R(B("All on", "Turn every clipping plane on", () => OnAll("all on", (d, ids) => ClipOps.SetOn(d, ids, true))),
             B("All off", "Turn every clipping plane off", () => OnAll("all off", (d, ids) => ClipOps.SetOn(d, ids, false))),
             B("Flip", "Reverse the clipping direction" + selTip, () => OnSelected("flip", ClipOps.Flip)),
-            B("Zoom", "Zoom the active viewport to the picked planes" + selTip, () => Act(d => ClipOps.Zoom(d, SelectedIds()), redraw: false)))
+            B("Zoom", "Zoom the active viewport to the picked planes" + selTip, () => Act(d => ClipOps.Zoom(d, SelectedIds()), redraw: false))),
+          R(B("Export drawings…", "Export the planes as 2D section drawings (DWG / 3DM), one file per plane named after it", ExportDrawings))
         }
       };
 
@@ -416,7 +417,15 @@ namespace EnzymeClippingManager.UI
         Item("Clip active view only", () => OnSelected("active view only", (d, ids) => ClipOps.SetViewportsExactly(d, ids, new[] { ActiveId(d) }))),
         Item("Clip all views", () => OnSelected("all views", (d, ids) => ClipOps.SetViewportsExactly(d, ids, ClipOps.Viewports(d).Select(v => v.Id).ToList()))),
         new SeparatorMenuItem(),
-        Item("Number names…", NumberNames));
+        Item("Number names…", NumberNames),
+        Item("Export drawings…", ExportDrawings));
+    }
+
+    void ExportDrawings()
+    {
+      var doc = Doc; if (doc == null) return;
+      var msg = ExportDialog.Run(doc, SelectedIds(), this);
+      if (!string.IsNullOrEmpty(msg)) _status.Text = msg;
     }
 
     void NumberNames()

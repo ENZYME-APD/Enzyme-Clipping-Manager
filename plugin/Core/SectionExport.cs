@@ -1,0 +1,329 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using Rhino;
+using Rhino.DocObjects;
+using Rhino.FileIO;
+using Rhino.Geometry;
+
+namespace EnzymeClippingManager.Core
+{
+  public enum ExportContent { SectionAndBeyond = 0, SectionOnly = 1 }
+
+  public sealed class ExportOptions
+  {
+    public ExportContent Content = ExportContent.SectionAndBeyond;
+    /// <summary>How far behind the cut to draw, in model units. 0 = no limit.</summary>
+    public double Depth = 0;
+    public bool FillCuts = true;
+    public bool HiddenLines = false;
+    public bool IncludeCurves = false;
+    public bool Dwg = true;
+    public bool Rhino3dm = true;
+    public bool Overwrite = true;
+    public string Folder = "";
+  }
+
+  public sealed class ExportResult
+  {
+    public string PlaneName;
+    public List<string> Files = new List<string>();
+    public string Error;
+    public int Curves;
+  }
+
+  /// <summary>
+  /// Turns clipping planes into 2D section drawings (Make2D with the plane as the cut), one file per
+  /// plane named after it. The drawing looks at the side the plane keeps: Rhino hides the side the
+  /// plane's arrow points to, so the camera stands on that side and looks back against the arrow.
+  /// Drawings use a frame tied to the world origin, so parallel sections line up when overlaid.
+  /// </summary>
+  public static class SectionExport
+  {
+    sealed class Source
+    {
+      public GeometryBase Geometry;
+      public Transform Xform;
+      public Tag Tag;
+    }
+
+    sealed class Tag
+    {
+      public int Key;
+      public string LayerPath;
+      public System.Drawing.Color Color;
+    }
+
+    // ------------------------------------------------------------------ gather model geometry once
+    static List<Source> Gather(RhinoDoc doc, bool includeCurves)
+    {
+      var list = new List<Source>();
+      int key = 0;
+      var s = new ObjectEnumeratorSettings
+      {
+        NormalObjects = true, LockedObjects = true, HiddenObjects = false, VisibleFilter = true,
+        ReferenceObjects = true, IncludeLights = false, IncludeGrips = false, IncludePhantoms = false
+      };
+      foreach (var o in doc.Objects.GetObjectList(s))
+        Add(doc, o, Transform.Identity, includeCurves, list, ref key, 0);
+      return list;
+    }
+
+    static void Add(RhinoDoc doc, RhinoObject o, Transform xf, bool includeCurves, List<Source> list, ref int key, int depth)
+    {
+      if (o == null || depth > 16) return;
+      var layer = doc.Layers.FindIndex(o.Attributes.LayerIndex);
+      if (layer != null && !layer.IsVisible) return;
+
+      if (o is InstanceObject inst)
+      {
+        var x = xf * inst.InstanceXform;
+        foreach (var child in inst.InstanceDefinition?.GetObjects() ?? new RhinoObject[0])
+          Add(doc, child, x, includeCurves, list, ref key, depth + 1);
+        return;
+      }
+
+      GeometryBase g = null;
+      switch (o.Geometry)
+      {
+        case ClippingPlaneSurface _: return;
+        case Brep b: g = b; break;
+        case Extrusion e: g = e.ToBrep(); break;
+        case Mesh m: g = m; break;
+        case SubD sd: g = sd.ToBrep(SubDToBrepOptions.Default); break;
+        case Surface srf: g = srf.ToBrep(); break;
+        case Curve c when includeCurves: g = c; break;
+        default: return;
+      }
+      if (g == null) return;
+
+      var color = o.Attributes.DrawColor(doc);
+      list.Add(new Source
+      {
+        Geometry = g, Xform = xf,
+        Tag = new Tag { Key = key++, LayerPath = layer?.FullPath ?? "Default", Color = color }
+      });
+    }
+
+    // ------------------------------------------------------------------ camera
+    static ViewportInfo Camera(Plane cut, BoundingBox bb)
+    {
+      var n = cut.ZAxis; n.Unitize();
+      var dir = -n;                                         // look against the arrow, at the kept side
+      var up = Math.Abs(n * Vector3d.ZAxis) < 0.9 ? Vector3d.ZAxis : Vector3d.YAxis;
+      var zc = -dir;                                        // camera Z points back towards the viewer
+      var yc = up - (up * zc) * zc; yc.Unitize();
+      var xc = Vector3d.CrossProduct(yc, zc); xc.Unitize();
+
+      // camera on the hidden side, on the line through the world origin's projection,
+      // so the drawing frame is shared by every plane with the same direction
+      var corners = bb.GetCorners();
+      double far = corners.Max(p => (p - cut.Origin) * n);
+      double near = corners.Min(p => (p - cut.Origin) * n);
+      var o = cut.ClosestPoint(Point3d.Origin);
+      var dist = Math.Max(far, 0) + bb.Diagonal.Length * 0.05 + 1.0;
+      var loc = o + n * dist;
+
+      double minX = double.MaxValue, maxX = double.MinValue, minY = double.MaxValue, maxY = double.MinValue;
+      foreach (var p in corners)
+      {
+        var v = p - loc;
+        double x = v * xc, y = v * yc;
+        minX = Math.Min(minX, x); maxX = Math.Max(maxX, x);
+        minY = Math.Min(minY, y); maxY = Math.Max(maxY, y);
+      }
+      double pad = Math.Max(maxX - minX, maxY - minY) * 0.02 + 0.01;
+
+      var vi = new ViewportInfo();
+      vi.ChangeToParallelProjection(true);
+      vi.SetCameraLocation(loc);
+      vi.SetCameraDirection(dir);
+      vi.SetCameraUp(yc);
+      double depthFar = dist - near + bb.Diagonal.Length * 0.05 + 1.0;
+      vi.SetFrustum(minX - pad, maxX + pad, minY - pad, maxY + pad, 0.01, Math.Max(depthFar, 1.0));
+      return vi;
+    }
+
+    // ------------------------------------------------------------------ one drawing
+    sealed class DrawingCurve { public Curve Curve; public Tag Tag; public string Kind; }
+
+    static List<DrawingCurve> Draw(Plane cut, List<Source> sources, BoundingBox bb, ExportOptions opt, double tol)
+    {
+      var p = new HiddenLineDrawingParameters
+      {
+        AbsoluteTolerance = tol,
+        Flatten = true,
+        IncludeHiddenCurves = opt.HiddenLines,
+        IncludeTangentEdges = false,
+        IncludeTangentSeams = false
+      };
+      p.SetViewport(Camera(cut, bb));
+      foreach (var s in sources) p.AddGeometry(s.Geometry, s.Xform, s.Tag);
+      p.AddClippingPlane(cut);
+      if (opt.Depth > 0)
+      {
+        // a second plane facing the other way hides everything further than Depth behind the cut
+        var back = new Plane(cut.Origin - cut.ZAxis * opt.Depth, -cut.XAxis, cut.YAxis);
+        p.AddClippingPlane(back);
+      }
+
+      var result = new List<DrawingCurve>();
+      using (var hld = HiddenLineDrawing.Compute(p, true))
+      {
+        if (hld == null) return result;
+        var flatten = Transform.PlanarProjection(Plane.WorldXY);
+        foreach (var seg in hld.Segments)
+        {
+          var parent = seg?.ParentCurve;
+          if (parent == null || parent.SilhouetteType == SilhouetteType.None) continue;
+          bool isCut = parent.SilhouetteType == SilhouetteType.SectionCut;
+          if (opt.Content == ExportContent.SectionOnly && !isCut) continue;
+
+          string kind;
+          if (seg.SegmentVisibility == HiddenLineDrawingSegment.Visibility.Visible) kind = isCut ? "Cut" : "Visible";
+          else if (seg.SegmentVisibility == HiddenLineDrawingSegment.Visibility.Hidden && opt.HiddenLines && !isCut) kind = "Hidden";
+          else continue;
+
+          var crv = seg.CurveGeometry?.DuplicateCurve();
+          if (crv == null) continue;
+          crv.Transform(flatten);
+          result.Add(new DrawingCurve { Curve = crv, Tag = parent.SourceObject?.Tag as Tag, Kind = kind });
+        }
+      }
+      return result;
+    }
+
+    // ------------------------------------------------------------------ writing
+    static int EnsureLayer(RhinoDoc d, string fullPath, System.Drawing.Color color, double plotWeight)
+    {
+      int idx = d.Layers.FindByFullPath(fullPath, -1);
+      if (idx >= 0) return idx;
+      var parts = fullPath.Split(new[] { "::" }, StringSplitOptions.RemoveEmptyEntries);
+      Guid parent = Guid.Empty;
+      string path = "";
+      for (int i = 0; i < parts.Length; i++)
+      {
+        path = i == 0 ? parts[0] : path + "::" + parts[i];
+        idx = d.Layers.FindByFullPath(path, -1);
+        if (idx < 0)
+        {
+          var l = new Layer { Name = parts[i], ParentLayerId = parent, Color = color, PlotWeight = plotWeight };
+          idx = d.Layers.Add(l);
+        }
+        parent = d.Layers[idx].Id;
+      }
+      return idx;
+    }
+
+    static readonly Dictionary<string, double> Weights = new Dictionary<string, double>
+    {
+      ["Cut"] = 0.5, ["Visible"] = 0.18, ["Hidden"] = 0.13, ["Fill"] = 0.0
+    };
+
+    static void Write(RhinoDoc src, List<DrawingCurve> curves, ExportOptions opt, string basePath, ExportResult res)
+    {
+      using (var d = RhinoDoc.CreateHeadless(null))
+      {
+        d.ModelUnitSystem = src.ModelUnitSystem;
+        d.ModelAbsoluteTolerance = src.ModelAbsoluteTolerance;
+        d.ModelAngleToleranceRadians = src.ModelAngleToleranceRadians;
+        double tol = src.ModelAbsoluteTolerance;
+
+        foreach (var c in curves)
+        {
+          var srcPath = c.Tag?.LayerPath ?? "Default";
+          var color = c.Kind == "Hidden" ? System.Drawing.Color.Gray : (c.Tag?.Color ?? System.Drawing.Color.Black);
+          var layer = EnsureLayer(d, c.Kind + "::" + srcPath, color, Weights[c.Kind]);
+          d.Objects.AddCurve(c.Curve, new ObjectAttributes { LayerIndex = layer });
+          res.Curves++;
+        }
+
+        if (opt.FillCuts)
+        {
+          int solid = d.HatchPatterns.FindName(HatchPattern.Defaults.Solid.Name)?.Index ?? -1;
+          if (solid < 0) solid = d.HatchPatterns.Add(HatchPattern.Defaults.Solid);
+          foreach (var grp in curves.Where(c => c.Kind == "Cut").GroupBy(c => c.Tag?.Key ?? -1))
+          {
+            var joined = Curve.JoinCurves(grp.Select(c => c.Curve), tol * 2);
+            var closed = joined.Where(c => c.IsClosed && c.IsPlanar(tol)).ToList();
+            if (closed.Count == 0) continue;
+            var tag = grp.First().Tag;
+            var layer = EnsureLayer(d, "Fill::" + (tag?.LayerPath ?? "Default"), System.Drawing.Color.FromArgb(200, 200, 200), 0);
+            foreach (var h in Hatch.Create(closed, solid, 0, 1, tol) ?? new Hatch[0])
+              d.Objects.AddHatch(h, new ObjectAttributes { LayerIndex = layer });
+          }
+        }
+
+        if (opt.Rhino3dm)
+        {
+          var path = basePath + ".3dm";
+          if (d.Write3dmFile(path, new FileWriteOptions { SuppressDialogBoxes = true })) res.Files.Add(path);
+          else res.Error = AppendErr(res.Error, "3DM write failed");
+        }
+        if (opt.Dwg)
+        {
+          var path = basePath + ".dwg";
+          if (FileDwg.Write(path, d, new FileDwgWriteOptions())) res.Files.Add(path);
+          else res.Error = AppendErr(res.Error, "DWG write failed");
+        }
+      }
+    }
+
+    static string AppendErr(string a, string b) => string.IsNullOrEmpty(a) ? b : a + "; " + b;
+
+    // ------------------------------------------------------------------ public entry
+    public static string SafeFileName(string name)
+    {
+      var bad = new HashSet<char>(Path.GetInvalidFileNameChars().Concat(new[] { '/', '\\', ':', '*', '?', '"', '<', '>', '|' }));
+      var s = new string((name ?? "").Select(ch => bad.Contains(ch) ? '_' : ch).ToArray()).Trim().Trim('.');
+      return string.IsNullOrEmpty(s) || s == "(unnamed)" ? "Clipping plane" : s;
+    }
+
+    public static List<ExportResult> Export(RhinoDoc doc, IList<Guid> planeIds, ExportOptions opt, Action<int, string> progress = null)
+    {
+      var results = new List<ExportResult>();
+      Directory.CreateDirectory(opt.Folder);
+
+      var sources = Gather(doc, opt.IncludeCurves);
+      var bb = BoundingBox.Empty;
+      foreach (var s in sources)
+      {
+        var b = s.Geometry.GetBoundingBox(true);
+        if (!s.Xform.IsIdentity) b.Transform(s.Xform);
+        bb.Union(b);
+      }
+
+      var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+      int i = 0;
+      foreach (var id in planeIds)
+      {
+        i++;
+        if (!(doc.Objects.FindId(id) is ClippingPlaneObject cp)) continue;
+        var name = string.IsNullOrWhiteSpace(cp.Attributes.Name) ? "Clipping plane" : cp.Attributes.Name.Trim();
+        var res = new ExportResult { PlaneName = name };
+        results.Add(res);
+        progress?.Invoke(i, name);
+
+        try
+        {
+          if (sources.Count == 0 || !bb.IsValid) { res.Error = "nothing visible to draw"; continue; }
+
+          // unique file name per export run; skip existing files unless overwriting
+          var stem = SafeFileName(name);
+          var unique = stem; int n = 2;
+          while (!used.Add(unique)) unique = $"{stem}_{n++}";
+          var basePath = Path.Combine(opt.Folder, unique);
+          if (!opt.Overwrite && ((opt.Dwg && File.Exists(basePath + ".dwg")) || (opt.Rhino3dm && File.Exists(basePath + ".3dm"))))
+          { res.Error = "file exists (skipped)"; continue; }
+
+          var curves = Draw(cp.ClippingPlaneGeometry.Plane, sources, bb, opt, doc.ModelAbsoluteTolerance);
+          if (curves.Count == 0) { res.Error = "the plane cuts nothing"; continue; }
+          Write(doc, curves, opt, basePath, res);
+        }
+        catch (Exception ex) { res.Error = ex.Message; }
+      }
+      return results;
+    }
+  }
+}

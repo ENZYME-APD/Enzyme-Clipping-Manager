@@ -67,3 +67,18 @@ namespace EnzymeClippingManager
     }
   }
 }
+
+namespace EnzymeClippingManager
+{
+  /// <summary>Exports clipping planes to 2D section drawings (DWG / 3DM) named after the planes.</summary>
+  public class EnzymeClippingExportCommand : Command
+  {
+    public override string EnglishName => "EnzymeClippingExport";
+    protected override Result RunCommand(RhinoDoc doc, RunMode mode)
+    {
+      var msg = ExportDialog.Run(doc, ClipOps.SelectedPlanes(doc), null);
+      if (!string.IsNullOrEmpty(msg)) RhinoApp.WriteLine(msg);
+      return Result.Success;
+    }
+  }
+}
