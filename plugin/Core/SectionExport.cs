@@ -35,10 +35,10 @@ namespace EnzymeClippingManager.Core
 
   /// <summary>
   /// Turns clipping planes into 2D section drawings (Make2D with the plane as the cut), one file per
-  /// plane named after it. Rhino's display hides the side the plane's arrow points to, while Make2D's
-  /// AddClippingPlane keeps the side its normal points to, so the cut plane is handed to Make2D reversed.
-  /// The camera stands on the hidden (arrow) side and looks back against the arrow, at the cut face,
-  /// the same way you look at the section in the viewport.
+  /// plane named after it. Rhino hides the side the plane's arrow points to (Make2D does the same), so
+  /// the camera stands on that side and looks back against the arrow, at the cut face, as in the viewport.
+  /// Results are mapped back to world space and laid out in our own drawing frame (right = view
+  /// direction × up), so the output never depends on Make2D's internal coordinate convention.
   /// Drawings use a frame tied to the world origin, so parallel sections line up when overlaid.
   /// </summary>
   public static class SectionExport
@@ -109,7 +109,7 @@ namespace EnzymeClippingManager.Core
     }
 
     // ------------------------------------------------------------------ camera
-    static ViewportInfo Camera(Plane cut, BoundingBox bb)
+    static ViewportInfo Camera(Plane cut, BoundingBox bb, out Plane frame)
     {
       var n = cut.ZAxis; n.Unitize();
       var dir = -n;                                         // look against the arrow, at the kept side
@@ -126,6 +126,7 @@ namespace EnzymeClippingManager.Core
       var o = cut.ClosestPoint(Point3d.Origin);
       var dist = Math.Max(far, 0) + bb.Diagonal.Length * 0.05 + 1.0;
       var loc = o + n * dist;
+      frame = new Plane(o, xc, yc);   // drawing x = right, y = up, origin on the world origin's projection
 
       double minX = double.MaxValue, maxX = double.MinValue, minY = double.MaxValue, maxY = double.MinValue;
       foreach (var p in corners)
@@ -160,21 +161,22 @@ namespace EnzymeClippingManager.Core
         IncludeTangentEdges = false,
         IncludeTangentSeams = false
       };
-      p.SetViewport(Camera(cut, bb));
+      p.SetViewport(Camera(cut, bb, out var frame));
       foreach (var s in sources) p.AddGeometry(s.Geometry, s.Xform, s.Tag);
-      // Make2D keeps the normal side: reverse the plane so it keeps what the viewport shows
-      p.AddClippingPlane(new Plane(cut.Origin, -cut.XAxis, cut.YAxis));
+      p.AddClippingPlane(cut);
       if (opt.Depth > 0)
       {
-        // a second plane, facing back towards the cut, drops everything further than Depth behind it
-        p.AddClippingPlane(new Plane(cut.Origin - cut.ZAxis * opt.Depth, cut.XAxis, cut.YAxis));
+        // a second plane, facing away from the cut, hides everything further than Depth behind it
+        p.AddClippingPlane(new Plane(cut.Origin - cut.ZAxis * opt.Depth, -cut.XAxis, cut.YAxis));
       }
 
       var result = new List<DrawingCurve>();
       using (var hld = HiddenLineDrawing.Compute(p, true))
       {
         if (hld == null) return result;
-        var flatten = Transform.PlanarProjection(Plane.WorldXY);
+        // HLD space -> world -> drawing frame -> flat on world XY
+        if (!hld.WorldToHiddenLine.TryGetInverse(out var hldToWorld)) hldToWorld = Transform.Identity;
+        var toSheet = Transform.PlanarProjection(Plane.WorldXY) * Transform.PlaneToPlane(frame, Plane.WorldXY) * hldToWorld;
         foreach (var seg in hld.Segments)
         {
           var parent = seg?.ParentCurve;
@@ -189,7 +191,7 @@ namespace EnzymeClippingManager.Core
 
           var crv = seg.CurveGeometry?.DuplicateCurve();
           if (crv == null) continue;
-          crv.Transform(flatten);
+          crv.Transform(toSheet);
           result.Add(new DrawingCurve { Curve = crv, Tag = parent.SourceObject?.Tag as Tag, Kind = kind });
         }
       }
@@ -320,7 +322,7 @@ namespace EnzymeClippingManager.Core
           { res.Error = "file exists (skipped)"; continue; }
 
           var curves = Draw(cp.ClippingPlaneGeometry.Plane, sources, bb, opt, doc.ModelAbsoluteTolerance);
-          if (curves.Count == 0) { res.Error = "the plane cuts nothing"; continue; }
+          if (curves.Count == 0) { res.Error = "nothing visible behind this plane"; continue; }
           Write(doc, curves, opt, basePath, res);
         }
         catch (Exception ex) { res.Error = ex.Message; }
