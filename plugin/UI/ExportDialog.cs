@@ -15,6 +15,7 @@ namespace EnzymeClippingManager.UI
   {
     readonly RadioButtonList _scope = new RadioButtonList { Orientation = Orientation.Vertical };
     readonly DropDown _content = new DropDown();
+    readonly RadioButtonList _depthMode = new RadioButtonList { Orientation = Orientation.Vertical };
     readonly NumericStepper _depth = new NumericStepper { MinValue = 0, DecimalPlaces = 2, Width = 100, ToolTip = "0 = draw everything behind the cut" };
     readonly CheckBox _fill = new CheckBox { Text = "Fill cut areas (solid hatch)" };
     readonly CheckBox _hidden = new CheckBox { Text = "Hidden lines" };
@@ -51,7 +52,14 @@ namespace EnzymeClippingManager.UI
       var s = EnzymeClippingManagerPlugin.Instance.Settings;
       _scope.SelectedIndex = _picked.Count > 0 ? 0 : s.GetInteger("Export.Scope", 1) == 2 ? 2 : 1;
       _content.SelectedIndex = s.GetInteger("Export.Content", 0);
+      int withDepth = ClipOps.Planes(doc).Count(o => o.ClippingPlaneGeometry?.PlaneDepthEnabled == true);
+      _depthMode.Items.Add($"Each plane's own depth ({withDepth} of {_all.Count} have one; the rest: no limit)");
+      _depthMode.Items.Add("Same limit for all planes:");
+      _depthMode.Items.Add("No limit");
+      _depthMode.SelectedIndex = Math.Min(2, Math.Max(0, s.GetInteger("Export.DepthMode", 0)));
       _depth.Value = s.GetDouble("Export.Depth", 0);
+      _depthMode.SelectedIndexChanged += (o, e) => _depth.Enabled = _depthMode.SelectedIndex == 1;
+      _depth.Enabled = _depthMode.SelectedIndex == 1;
       _fill.Checked = s.GetBool("Export.Fill", true);
       _hidden.Checked = s.GetBool("Export.Hidden", false);
       _curves.Checked = s.GetBool("Export.Curves", false);
@@ -84,7 +92,7 @@ namespace EnzymeClippingManager.UI
         {
           new TableRow(new Label { Text = "Planes" }, _scope),
           new TableRow(new Label { Text = "Drawing" }, _content),
-          new TableRow(new Label { Text = "Depth limit" }, new StackLayout { Orientation = Orientation.Horizontal, Spacing = 6, Items = { _depth, new Label { Text = units + "  (0 = no limit)", VerticalAlignment = VerticalAlignment.Center } } }),
+          new TableRow(new Label { Text = "Depth limit" }, new StackLayout { Spacing = 4, Items = { _depthMode, new StackLayout { Orientation = Orientation.Horizontal, Spacing = 6, Padding = new Padding(22, 0, 0, 0), Items = { _depth, new Label { Text = units, VerticalAlignment = VerticalAlignment.Center } } } } }),
           new TableRow(new Label { Text = "Options" }, new StackLayout { Spacing = 4, Items = { _fill, _hidden, _curves } }),
           new TableRow(new Label { Text = "Formats" }, new StackLayout { Orientation = Orientation.Horizontal, Spacing = 12, Items = { _dwg, _3dm } }),
           new TableRow(new Label { Text = "Folder" }, new StackLayout { Orientation = Orientation.Horizontal, Spacing = 6, Items = { _folder, browse } }),
@@ -115,6 +123,7 @@ namespace EnzymeClippingManager.UI
       Options = new ExportOptions
       {
         Content = (ExportContent)Math.Max(0, _content.SelectedIndex),
+        DepthMode = (DepthMode)Math.Max(0, _depthMode.SelectedIndex),
         Depth = _depth.Value,
         FillCuts = _fill.Checked == true,
         HiddenLines = _hidden.Checked == true && _content.SelectedIndex == 0,
@@ -128,6 +137,7 @@ namespace EnzymeClippingManager.UI
       s.SetInteger("Export.Scope", _scope.SelectedIndex);
       s.SetInteger("Export.Content", _content.SelectedIndex);
       s.SetDouble("Export.Depth", _depth.Value);
+      s.SetInteger("Export.DepthMode", _depthMode.SelectedIndex);
       s.SetBool("Export.Fill", Options.FillCuts);
       s.SetBool("Export.Hidden", _hidden.Checked == true);
       s.SetBool("Export.Curves", Options.IncludeCurves);
@@ -164,7 +174,7 @@ namespace EnzymeClippingManager.UI
       int ok = results.Count(r => r.Files.Count > 0);
       foreach (var r in results)
         RhinoApp.WriteLine(r.Error == null
-          ? $"  {r.PlaneName}: {string.Join(", ", r.Files.Select(Path.GetFileName))} ({r.Curves} curves)"
+          ? $"  {r.PlaneName}: {string.Join(", ", r.Files.Select(Path.GetFileName))} ({r.Curves} curves, depth {(r.Depth > 0 ? r.Depth.ToString("0.##") : "no limit")})"
           : $"  {r.PlaneName}: {r.Error}");
       var summary = $"Exported {ok} of {results.Count} section(s) to {dlg.Options.Folder}";
       RhinoApp.WriteLine(summary);

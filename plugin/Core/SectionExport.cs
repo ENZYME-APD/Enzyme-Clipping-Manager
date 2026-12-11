@@ -11,11 +11,34 @@ namespace EnzymeClippingManager.Core
 {
   public enum ExportContent { SectionAndBeyond = 0, SectionOnly = 1 }
 
+  /// <summary>Where the depth limit of each drawing comes from.</summary>
+  public enum DepthMode
+  {
+    /// <summary>Each clipping plane's own Depth (Properties › Clipping plane); no limit where it is off.</summary>
+    PerPlane = 0,
+    /// <summary>The same limit for every plane.</summary>
+    Fixed = 1,
+    /// <summary>Draw everything behind the cut.</summary>
+    None = 2
+  }
+
   public sealed class ExportOptions
   {
     public ExportContent Content = ExportContent.SectionAndBeyond;
-    /// <summary>How far behind the cut to draw, in model units. 0 = no limit.</summary>
+    public DepthMode DepthMode = DepthMode.PerPlane;
+    /// <summary>Limit used with DepthMode.Fixed, in model units. 0 = no limit.</summary>
     public double Depth = 0;
+
+    /// <summary>The depth limit for one plane (0 = no limit).</summary>
+    public double DepthFor(ClippingPlaneSurface plane)
+    {
+      switch (DepthMode)
+      {
+        case DepthMode.PerPlane: return plane != null && plane.PlaneDepthEnabled && plane.PlaneDepth > 0 ? plane.PlaneDepth : 0;
+        case DepthMode.Fixed: return Math.Max(0, Depth);
+        default: return 0;
+      }
+    }
     public bool FillCuts = true;
     public bool HiddenLines = false;
     public bool IncludeCurves = false;
@@ -31,6 +54,8 @@ namespace EnzymeClippingManager.Core
     public List<string> Files = new List<string>();
     public string Error;
     public int Curves;
+    /// <summary>Depth limit used (0 = none).</summary>
+    public double Depth;
   }
 
   /// <summary>
@@ -194,7 +219,7 @@ namespace EnzymeClippingManager.Core
     // ------------------------------------------------------------------ one drawing
     sealed class DrawingCurve { public Curve Curve; public Tag Tag; public string Kind; }
 
-    static List<DrawingCurve> Draw(Plane cut, List<Source> sources, BoundingBox bb, ExportOptions opt, double tol)
+    static List<DrawingCurve> Draw(Plane cut, double depth, List<Source> sources, BoundingBox bb, ExportOptions opt, double tol)
     {
       var p = new HiddenLineDrawingParameters
       {
@@ -210,10 +235,10 @@ namespace EnzymeClippingManager.Core
       bool keepsNormal = MakeTwoDKeepsNormalSide();
       var n = cut.ZAxis;
       p.AddClippingPlane(KeepOppositeOf(cut.Origin, cut, n, keepsNormal));
-      if (opt.Depth > 0)
+      if (depth > 0)
       {
         // a second plane Depth behind the cut that keeps the side towards the cut
-        p.AddClippingPlane(KeepOppositeOf(cut.Origin - n * opt.Depth, cut, -n, keepsNormal));
+        p.AddClippingPlane(KeepOppositeOf(cut.Origin - n * depth, cut, -n, keepsNormal));
       }
 
       var result = new List<DrawingCurve>();
@@ -367,7 +392,8 @@ namespace EnzymeClippingManager.Core
           if (!opt.Overwrite && ((opt.Dwg && File.Exists(basePath + ".dwg")) || (opt.Rhino3dm && File.Exists(basePath + ".3dm"))))
           { res.Error = "file exists (skipped)"; continue; }
 
-          var curves = Draw(cp.ClippingPlaneGeometry.Plane, sources, bb, opt, doc.ModelAbsoluteTolerance);
+          res.Depth = opt.DepthFor(cp.ClippingPlaneGeometry);
+          var curves = Draw(cp.ClippingPlaneGeometry.Plane, res.Depth, sources, bb, opt, doc.ModelAbsoluteTolerance);
           if (curves.Count == 0) { res.Error = "nothing visible behind this plane"; continue; }
           Write(doc, curves, opt, basePath, res);
         }
